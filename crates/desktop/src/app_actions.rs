@@ -62,6 +62,9 @@ impl DiskApp {
         let Some(data) = &self.data else {
             return;
         };
+        if !data.snapshot.contains_node(id) {
+            return;
+        }
         let path = data.snapshot.path(id);
         match action {
             ItemAction::Copy => {
@@ -172,6 +175,9 @@ impl DiskApp {
         }
     }
     fn load_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.cleanup_busy {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.load_rx = Some(rx);
         self.status = "正在载入快照…".into();

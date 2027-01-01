@@ -350,13 +350,42 @@ impl TableDelegate for Explorer {
 pub struct Extensions {
     pub index: Option<Arc<AnalysisIndex>>,
     pub order: Vec<usize>,
+    sort_column: usize,
+    ascending: bool,
     pub columns: Vec<Column>,
 }
 impl Extensions {
+    pub fn set_index(&mut self, index: Arc<AnalysisIndex>) {
+        self.order = (0..index.extensions.len()).collect();
+        self.index = Some(index);
+        self.sort_rows();
+    }
+    fn sort_rows(&mut self) {
+        if let Some(index) = &self.index {
+            let Some(column) = self.columns.get(self.sort_column) else {
+                return;
+            };
+            let key = column.key.as_ref();
+            self.order.sort_unstable_by(|&a, &b| {
+                let a = &index.extensions[a];
+                let b = &index.extensions[b];
+                let cmp = match key {
+                    "extension" => a.extension.cmp(&b.extension),
+                    "files" => a.files.cmp(&b.files),
+                    "allocated" => a.allocated.cmp(&b.allocated),
+                    _ => a.size.cmp(&b.size),
+                };
+                if self.ascending { cmp } else { cmp.reverse() }
+            });
+        }
+    }
+
     pub fn new(_owner: WeakEntity<DiskApp>) -> Self {
         Self {
             index: None,
             order: vec![],
+            sort_column: 3,
+            ascending: false,
             columns: vec![
                 Column::new("extension", "扩展名").width(100.).sortable(),
                 Column::new("percent", "占比")
@@ -399,28 +428,10 @@ impl TableDelegate for Extensions {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        if let Some(index) = &self.index {
-            let Some(column) = self.columns.get(col) else {
-                return;
-            };
-            let key = column.key.as_ref();
-            self.order.sort_unstable_by(|&a, &b| {
-                let a = &index.extensions[a];
-                let b = &index.extensions[b];
-                let cmp = match key {
-                    "extension" => a.extension.cmp(&b.extension),
-                    "files" => a.files.cmp(&b.files),
-                    "allocated" => a.allocated.cmp(&b.allocated),
-                    _ => a.size.cmp(&b.size),
-                };
-                if matches!(sort, ColumnSort::Ascending) {
-                    cmp
-                } else {
-                    cmp.reverse()
-                }
-            });
-            cx.notify();
-        }
+        self.sort_column = col;
+        self.ascending = matches!(sort, ColumnSort::Ascending);
+        self.sort_rows();
+        cx.notify();
     }
     fn render_td(
         &mut self,

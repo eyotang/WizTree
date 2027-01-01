@@ -1,6 +1,9 @@
 //! Linear descendant summaries and a reusable file-extension index.
 use crate::Snapshot;
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NodeSummary {
     /// Descendant files, excluding this node itself.
@@ -25,19 +28,23 @@ pub struct AnalysisIndex {
     pub extensions: Vec<ExtensionStat>,
     extension_lookup: HashMap<String, usize>,
 }
+fn file_extension(name: &std::ffi::OsStr) -> String {
+    Path::new(name)
+        .extension()
+        .map_or_else(String::new, |value| value.to_string_lossy().to_lowercase())
+}
+
 impl AnalysisIndex {
     /// Descendant aggregation is O(n); extension grouping is expected O(n).
     /// Sorting the e extension groups costs O(e log e).
     pub fn new(snapshot: &Snapshot) -> Self {
         let mut nodes = vec![NodeSummary::default(); snapshot.nodes.len()];
         let mut groups: HashMap<String, ExtensionStat> = HashMap::new();
-        for (id, node) in snapshot.nodes.iter().enumerate() {
+        for (id, node) in snapshot.live_nodes() {
             if node.is_dir {
                 continue;
             }
-            let extension = Path::new(&node.name)
-                .extension()
-                .map_or_else(String::new, |value| value.to_string_lossy().to_lowercase());
+            let extension = file_extension(&node.name);
             let group = groups
                 .entry(extension.clone())
                 .or_insert_with(|| ExtensionStat {
@@ -63,23 +70,101 @@ impl AnalysisIndex {
                     .saturating_add(summary.dirs + u64::from(snapshot.nodes[id].is_dir));
             }
         }
-        let mut extensions: Vec<_> = groups.into_values().collect();
-        extensions.sort_unstable_by(|a, b| {
+        let mut index = Self {
+            nodes,
+            extensions: groups.into_values().collect(),
+            extension_lookup: HashMap::new(),
+        };
+        index.sort_extensions();
+        index
+    }
+
+    fn sort_extensions(&mut self) {
+        self.extensions.sort_unstable_by(|a, b| {
             b.size
                 .cmp(&a.size)
                 .then_with(|| a.extension.cmp(&b.extension))
         });
-        let extension_lookup = extensions
+        self.extension_lookup = self
+            .extensions
             .iter()
             .enumerate()
             .map(|(id, stat)| (stat.extension.clone(), id))
             .collect();
-        Self {
-            nodes,
-            extensions,
-            extension_lookup,
+    }
+
+    /// Apply successful trash operations to the corresponding snapshot, keeping
+    /// surviving IDs stable. Visit only removed subtrees and their parent chains.
+    pub fn remove_subtrees(&mut self, snapshot: &mut Snapshot, roots: &[usize]) {
+        let mut parents = HashSet::new();
+        let mut affected_types = HashMap::new();
+        let mut stack = Vec::new();
+        for &root in roots {
+            let Some(parent) = snapshot.nodes.get(root).and_then(|n| n.parent) else {
+                continue; // root, stale ID, or already removed with an ancestor
+            };
+            parents.insert(parent);
+            let node = &snapshot.nodes[root];
+            let (size, allocated) = (node.size, node.allocated);
+            let files = self.nodes[root].files + u64::from(!node.is_dir);
+            let dirs = self.nodes[root].dirs + u64::from(node.is_dir);
+            snapshot.files -= files;
+            snapshot.dirs -= dirs;
+            let mut ancestor = Some(parent);
+            while let Some(id) = ancestor {
+                let node = &mut snapshot.nodes[id];
+                node.size = node.size.saturating_sub(size);
+                node.allocated = node.allocated.saturating_sub(allocated);
+                self.nodes[id].files -= files;
+                self.nodes[id].dirs -= dirs;
+                ancestor = node.parent;
+            }
+
+            stack.push(root);
+            while let Some(id) = stack.pop() {
+                let node = &mut snapshot.nodes[id];
+                if node.parent.take().is_none() {
+                    continue;
+                }
+                if !node.is_dir {
+                    let ext = file_extension(&node.name);
+                    let group = self.extension_lookup[&ext];
+                    let stat = &mut self.extensions[group];
+                    stat.files -= 1;
+                    stat.size = stat.size.saturating_sub(node.size);
+                    stat.allocated = stat.allocated.saturating_sub(node.allocated);
+                    affected_types.insert(group, id);
+                }
+                stack.extend(std::mem::take(&mut node.children));
+                node.name = Default::default();
+                node.size = 0;
+                node.allocated = 0;
+                self.nodes[id] = NodeSummary::default();
+            }
+        }
+        // Batch siblings so each affected list is edited only once.
+        for parent in parents {
+            let mut children = std::mem::take(&mut snapshot.nodes[parent].children);
+            children.retain(|&id| snapshot.contains_node(id));
+            snapshot.nodes[parent].children = children;
+        }
+        if !affected_types.is_empty() {
+            for (group, last_removed) in affected_types {
+                let stat = &mut self.extensions[group];
+                // File IDs are ordered by the original arena walk. A single
+                // removal need not visit every file with the same extension.
+                if stat.file_ids.len() as u64 == stat.files + 1 {
+                    let pos = stat.file_ids.binary_search(&last_removed).unwrap();
+                    stat.file_ids.remove(pos);
+                } else {
+                    stat.file_ids.retain(|&id| snapshot.contains_node(id));
+                }
+            }
+            self.extensions.retain(|stat| stat.files != 0);
+            self.sort_extensions();
         }
     }
+
     pub fn extension(&self, extension: &str) -> Option<&ExtensionStat> {
         self.extension_lookup
             .get(&extension.trim_start_matches('.').to_lowercase())

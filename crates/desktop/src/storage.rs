@@ -120,12 +120,15 @@ struct Document {
 }
 fn document(snapshot: &Snapshot) -> io::Result<Document> {
     let root = unicode(snapshot.root.as_os_str(), "根路径")?.to_owned();
+    // The on-disk format is dense and parent-first. Compact only on export.
+    let mut ids = vec![0; snapshot.nodes.len()];
     let nodes = snapshot
-        .nodes
-        .iter()
-        .map(|node| {
+        .live_nodes()
+        .enumerate()
+        .map(|(new_id, (id, node))| {
+            ids[id] = new_id;
             Ok(StoredNode {
-                parent: node.parent,
+                parent: node.parent.map(|parent| ids[parent]),
                 name: unicode(&node.name, "文件名")?.to_owned(),
                 is_dir: node.is_dir,
                 size: node.size,
@@ -361,7 +364,7 @@ fn csv_field(value: &str) -> String {
 /// ISO 8601 UTC; missing dates are empty. Invalid IDs fail before replacing data.
 pub fn export_csv(snapshot: &Snapshot, ids: Option<&[usize]>, path: &Path) -> io::Result<()> {
     if let Some(ids) = ids
-        && ids.iter().any(|id| *id >= snapshot.nodes.len())
+        && ids.iter().any(|id| !snapshot.contains_node(*id))
     {
         return Err(invalid("CSV 选择包含无效节点编号"));
     }
@@ -387,7 +390,7 @@ pub fn export_csv(snapshot: &Snapshot, ids: Option<&[usize]>, path: &Path) -> io
                 row(id)?;
             }
         } else {
-            for id in 0..snapshot.nodes.len() {
+            for (id, _) in snapshot.live_nodes() {
                 row(id)?;
             }
         }

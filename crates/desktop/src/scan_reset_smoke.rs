@@ -17,6 +17,93 @@ impl DiskApp {
         assert!(types.delegate().index.is_none() && types.delegate().order.is_empty());
         assert!(types.selected_row().is_none());
     }
+    // Deliver simulated OS results through the production channel. The fixture
+    // remains on disk, so rescanning would bring the deleted entries back.
+    fn check_cleanup_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reader = self.data.as_ref().unwrap().snapshot.clone();
+        let find = |name: &str| reader.nodes.iter().position(|n| n.name == name).unwrap();
+        let (alpha, nested, leaf) = (find("alpha"), find("nested"), find("a.txt"));
+        let (beta, other) = (find("beta"), find("row-000.bin"));
+        let initial = reader.nodes[0].size;
+        let removed = reader.nodes[alpha].size + reader.nodes[other].size;
+        let arena = reader.nodes.as_ptr();
+        self.navigate_to(alpha, window, cx);
+        self.navigate_to(nested, window, cx);
+        self.go_back(&GoBack, window, cx);
+        self.select(leaf, cx);
+        self.toggle_mark(leaf, cx);
+        let (tx, rx) = mpsc::channel();
+        self.cleanup_rx = Some(rx);
+        self.cleanup_busy = true;
+        tx.send(CleanupReport {
+            snapshot: reader.clone(),
+            succeeded: vec![leaf],
+            failed: vec![],
+        })
+        .unwrap();
+        self.poll_cleanup(cx);
+        assert!(self.cleanup_busy && self.job.is_none());
+        assert_eq!(reader.nodes[0].size, initial);
+        drop(reader);
+        self.poll_cleanup(cx);
+        assert!(!self.cleanup_busy && self.job.is_none());
+        assert_eq!(
+            (self.scope, self.map_root, self.selected),
+            (alpha, alpha, alpha)
+        );
+        assert!(self.marked.is_empty());
+        assert!(
+            !self
+                .types
+                .read(cx)
+                .delegate()
+                .index
+                .as_ref()
+                .unwrap()
+                .extensions
+                .iter()
+                .any(|stat| stat.extension == "txt")
+        );
+
+        self.go_forward(&GoForward, window, cx);
+        assert_eq!(self.scope, nested);
+        for id in [nested, other, beta] {
+            self.toggle_mark(id, cx);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cleanup_rx = Some(rx);
+        self.cleanup_busy = true;
+        tx.send(CleanupReport {
+            snapshot: self.data.as_ref().unwrap().snapshot.clone(),
+            succeeded: vec![nested, other],
+            failed: vec![(beta, "simulated failure".into())],
+        })
+        .unwrap();
+        self.poll_cleanup(cx);
+        assert!(!self.cleanup_busy && self.job.is_none());
+        assert_eq!(
+            (self.scope, self.map_root, self.selected),
+            (alpha, alpha, alpha)
+        );
+        assert!(self.expanded.contains(&alpha) && !self.expanded.contains(&nested));
+        assert_eq!(self.mark_plan.roots, [beta]);
+        assert!(self.status.contains("simulated failure"));
+        let data = self.data.as_ref().unwrap();
+        assert_eq!(data.snapshot.nodes.as_ptr(), arena);
+        assert_eq!(data.snapshot.nodes[0].size, initial - removed);
+        assert!(data.snapshot.nodes[alpha].children.is_empty());
+        assert!(self.rows.iter().all(|r| data.snapshot.contains_node(r.id)));
+        assert!(
+            self.tiles
+                .iter()
+                .all(|t| t.id.is_none_or(|id| data.snapshot.contains_node(id)))
+        );
+        self.toggle_mark(beta, cx);
+        self.go_back(&GoBack, window, cx);
+        self.go_back(&GoBack, window, cx);
+        assert_eq!(self.scope, 0);
+        eprintln!("[scan-reset-smoke] incremental single and partial batch cleanup passed");
+    }
     fn schedule_scan_reset_smoke(window: &Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |app, cx| {
             for _ in 0..100 {
@@ -24,6 +111,7 @@ impl DiskApp {
                 if app.update_in(cx, |app, _, _| app.data.is_some() && app.job.is_none() && !app.querying && !app.tiles.is_empty()).unwrap() { break; }
             }
             let (new_path, real_scan_rx, held_tx) = app.update_in(cx, |app, window, cx| {
+                app.check_cleanup_refresh(window, cx);
                 let snapshot = app.data.as_ref().expect("initial fixture scan").snapshot.clone();
                 let alpha = snapshot.nodes.iter().position(|node| node.name == "alpha").unwrap();
                 let beta = snapshot.nodes.iter().position(|node| node.name == "beta").unwrap();

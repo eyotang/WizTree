@@ -83,7 +83,7 @@ pub fn execute(request: &Query, generation: &AtomicU64) -> Option<Vec<Row>> {
         let excluded = request.exclude.to_lowercase();
         let mut duplicates = std::collections::HashMap::new();
         if request.duplicates {
-            for node in &s.nodes {
+            for (_, node) in s.live_nodes() {
                 if !node.is_dir {
                     *duplicates
                         .entry((node.name.clone(), node.size))
@@ -96,7 +96,10 @@ pub fn execute(request: &Query, generation: &AtomicU64) -> Option<Vec<Row>> {
             if id % 2048 == 0 && generation.load(Ordering::Relaxed) != request.version {
                 return None;
             }
-            if (node.is_dir && !request.include_folders) || node.size < request.minimum {
+            if !s.contains_node(id)
+                || (node.is_dir && !request.include_folders)
+                || node.size < request.minimum
+            {
                 continue;
             }
             if request.duplicates
@@ -301,6 +304,88 @@ mod regression_tests {
             })
             .collect()
     }
+    #[test]
+    fn cleanup_keeps_ids_and_counts_across_single_and_batched_deletions() {
+        let fixture = Fixture::new();
+        fixture.write("left/a/sub/one.TXT", 9, 1);
+        fixture.write("left/a/empty", 0, 2);
+        fixture.write("left/b/two.bin", 17, 3);
+        fixture.write("left/b/zero.txt", 0, 0);
+        fixture.write("right/keep.txt", 25, 4);
+        fixture.write("right/other.bin", 5, 5);
+        let mut q = fixture.query();
+        let left = node(&q, "left");
+        let a = node(&q, "left/a");
+        let sub = node(&q, "left/a/sub");
+        let one = node(&q, "left/a/sub/one.TXT");
+        let b = node(&q, "left/b");
+        let other = node(&q, "right/other.bin");
+        let keep = node(&q, "right/keep.txt");
+        let snapshot = Arc::get_mut(&mut q.snapshot).unwrap();
+        let index = Arc::get_mut(&mut q.index).unwrap();
+        let base = snapshot.nodes.as_ptr();
+        let allocated = snapshot.nodes[0].allocated - snapshot.nodes[one].allocated;
+        index.remove_subtrees(snapshot, &[one]);
+        assert_eq!(snapshot.nodes[0].allocated, allocated);
+        assert_eq!(snapshot.nodes[0].size, 47);
+        assert_eq!(snapshot.nodes[left].size, 17);
+        assert_eq!(snapshot.nodes[a].size, 0);
+        assert!(snapshot.nodes[sub].children.is_empty());
+        assert_eq!(index.nodes[a].files, 1);
+        assert_eq!(index.extension("TXT").unwrap().files, 2);
+        // Cross-directory batch with overlapping, stale and repeated inputs.
+        index.remove_subtrees(snapshot, &[a, sub, b, other, b, one, 0, usize::MAX]);
+        assert_eq!(snapshot.nodes.as_ptr(), base);
+        assert_eq!((snapshot.files, snapshot.dirs), (1, 3));
+        assert_eq!(snapshot.nodes[0].size, 25);
+        assert_eq!(snapshot.nodes[0].allocated, snapshot.nodes[keep].allocated);
+        assert_eq!(snapshot.path(keep), snapshot.root.join("right/keep.txt"));
+        assert!(snapshot.nodes[left].children.is_empty());
+        assert!(!snapshot.contains_node(sub));
+        assert_eq!(index.nodes, AnalysisIndex::new(snapshot).nodes);
+        assert_eq!(index.extensions.len(), 1);
+        assert_eq!(index.extension("txt").unwrap().size, 25);
+        assert!(index.extension("bin").is_none());
+        assert_eq!(rows(&q).iter().map(|r| r.id).collect::<Vec<_>>(), [keep]);
+        q.mode = Mode::Tree;
+        q.expanded = HashSet::from([0, left, a, b]);
+        assert_eq!(rows(&q).len(), 3);
+    }
+
+    #[test]
+    fn removed_nodes_stay_out_of_duplicate_search_and_exports() {
+        let fixture = Fixture::new();
+        fixture.write("gone/copy.txt", 8, 1);
+        fixture.write("kept/copy.txt", 8, 2);
+        let mut q = fixture.query();
+        q.duplicates = true;
+        assert_eq!(rows(&q).len(), 2);
+        let gone = node(&q, "gone");
+        let stale = node(&q, "gone/copy.txt");
+        Arc::get_mut(&mut q.index)
+            .unwrap()
+            .remove_subtrees(Arc::get_mut(&mut q.snapshot).unwrap(), &[gone]);
+        assert!(rows(&q).is_empty());
+        q.duplicates = false;
+        q.query = "*.txt".into();
+        assert_eq!(rows(&q).len(), 1);
+        let snapshot = &q.snapshot;
+        assert!(!snapshot.contains_node(stale));
+        assert!(crate::interaction::trash_target(snapshot, stale).is_err());
+        let csv = fixture.0.join("out.csv");
+        crate::storage::export_csv(snapshot, None, &csv).unwrap();
+        let text = fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        assert!(!text.contains("gone"));
+        assert!(crate::storage::export_csv(snapshot, Some(&[stale]), &csv).is_err());
+        let json = fixture.0.join("out.json");
+        crate::storage::save(snapshot, &json).unwrap();
+        let loaded = crate::storage::load(&json).unwrap();
+        assert_eq!(loaded.nodes.len(), 3);
+        assert_eq!(loaded.path(2), snapshot.root.join("kept/copy.txt"));
+        assert_eq!(loaded.nodes[0].size, 8);
+    }
+
     #[test]
     fn expanded_tree_preserves_depth_and_allocated_sibling_order_after_collapse() {
         let fixture = Fixture::new();

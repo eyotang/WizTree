@@ -133,6 +133,21 @@ pub struct Snapshot {
     pub issues: Vec<ScanIssue>,
 }
 impl Snapshot {
+    /// Removed arena slots have no parent. Only the scan root can be live
+    /// without one. IDs are never reused within a snapshot.
+    pub fn contains_node(&self, id: usize) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|node| id == 0 || node.parent.is_some())
+    }
+
+    pub fn live_nodes(&self) -> impl Iterator<Item = (usize, &Node)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(id, node)| *id == 0 || node.parent.is_some())
+    }
+
     pub fn path(&self, mut id: usize) -> PathBuf {
         let mut parts = Vec::new();
         while let Some(parent) = self.nodes[id].parent {
@@ -161,7 +176,7 @@ impl Snapshot {
     }
     pub fn write_csv(&self, mut output: impl Write) -> io::Result<()> {
         writeln!(output, "path,type,size,allocated")?;
-        for (id, node) in self.nodes.iter().enumerate() {
+        for (id, node) in self.live_nodes() {
             let escaped = self.path(id).to_string_lossy().replace('"', "\"\"");
             writeln!(
                 output,

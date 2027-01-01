@@ -130,6 +130,7 @@ pub struct DiskApp {
     mark_plan: Arc<MarkPlan>,
     cleanup_busy: bool,
     cleanup_rx: Option<mpsc::Receiver<CleanupReport>>,
+    pending_removals: Vec<usize>,
     path: Entity<InputState>,
     search: Entity<InputState>,
     minimum: Entity<InputState>,
@@ -378,6 +379,7 @@ impl DiskApp {
             mark_plan: Arc::new(MarkPlan::default()),
             cleanup_busy: false,
             cleanup_rx: None,
+            pending_removals: Vec::new(),
             path,
             search,
             minimum,
@@ -821,11 +823,7 @@ impl DiskApp {
         let index = data.index.clone();
         self.types.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            delegate.order = (0..index.extensions.len()).collect();
-            delegate
-                .order
-                .sort_unstable_by_key(|&i| std::cmp::Reverse(index.extensions[i].allocated));
-            delegate.index = Some(index);
+            delegate.set_index(index);
             table.refresh(cx);
             cx.notify();
         });

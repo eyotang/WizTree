@@ -59,7 +59,7 @@ xattr -dr com.apple.quarantine "/Applications/WizTree.app"
 面向 Ubuntu 24.04 及以上的 x86_64 系统，发布原生 `.deb`，由包管理器处理运行依赖及桌面入口，无需 install.sh。
 
 ```sh
-sudo apt install ./WizTree-0.1.2-ubuntu-amd64.deb
+sudo apt install ./WizTree-0.1.3-ubuntu-amd64.deb
 ```
 
 安装后从应用列表打开 WizTree，也可运行 `wiztree`。下载新版 DEB 后使用相同命令升级；卸载：
@@ -85,3 +85,10 @@ MFT 可以用于整盘或所选文件夹。分析文件夹时需要先读取卷�
 Windows 普通目录后端使用 FILE_FULL_DIR_INFO，避免请求未使用的文件 ID 和 DOS 短名。[微软结构说明](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_full_dir_info)解释了两种元数据查询的读取范围差异。
 
 最近一次本地扫描诊断写入用户配置目录的 last-scan.json，记录版本、目标目录、权限、模式和阶段耗时；它不会上传，也不作为结果数据库。比较性能时需同时核对权限、实际后端、文件数量和缓存状态。
+
+## Cloudflare 更新清单
+
+1. 在同一提交上完成 Rust checks 和 Build distribution packages。下载四份平台产物，分别核对包校验值、发布审计和验证报告。对照待发布提交生成的源码包，保留一份源码 ZIP。
+2. 汇总平台报告为 `release-verification.json`。生成 UTF-8 的 `latest.json`，包含不带 v 的 `version`、`notes`、`pub_date` 和 `platforms`。平台键为 `windows-x86_64`、`darwin-aarch64`、`darwin-x86_64` 和 `linux-x86_64`，每项包含正式附件的 `url`、`sha256` 和字节数 `size`。将清单、验证报告、源码包和四个安装包的摘要写入 `SHA256SUMS.txt`。
+3. 将以上文件上传到 GitHub Release，确认标签对应已验证的提交，再公开稳定版。校验实际下载的附件，确认该版本仍为最新稳定版。
+4. 从最新的 `eyotang/app-update` 主分支开始，只将 Release 的清单原样写入 `wiztree/latest.json` 并推送。内容相同则跳过，遇到并发更新先取最新主分支再复核。检查部署工作流成功，并逐字节比对 [Cloudflare 清单](https://app-update.bensetang.workers.dev/wiztree/latest.json)、目标仓库及 Release 附件。同步失败时只重试清单或部署，保留已发布的安装包与标签。

@@ -31,6 +31,9 @@ impl DiskApp {
         self.map_root = location.map_root;
         self.selected = location.selected;
         self.expanded = location.expanded;
+        if let Some(data) = &self.data {
+            self.expanded.retain(|&id| data.snapshot.contains_node(id));
+        }
         self.mode = location.mode;
         self.extension = location.extension;
         self.duplicates = location.duplicates;
@@ -96,6 +99,13 @@ impl DiskApp {
         cx.notify();
     }
     fn select_map_node(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .data
+            .as_ref()
+            .is_some_and(|data| data.snapshot.contains_node(id))
+        {
+            return;
+        }
         window.focus(&self.map_focus, cx);
         self.select(id, cx);
         self.sidebar_tab = SidebarTab::Details;
@@ -120,7 +130,7 @@ impl DiskApp {
         let Some(data) = &self.data else {
             return;
         };
-        if id >= data.snapshot.nodes.len() {
+        if !data.snapshot.contains_node(id) {
             return;
         }
         if !self.marked.remove(&id) {
@@ -150,7 +160,11 @@ impl DiskApp {
         cx.notify();
     }
     fn confirm_trash(&mut self, ids: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cleanup_busy || self.job.is_some() || self.elevation_pending() {
+        if self.cleanup_busy
+            || self.job.is_some()
+            || self.load_rx.is_some()
+            || self.elevation_pending()
+        {
             return;
         }
         let Some(data) = &self.data else {
@@ -252,46 +266,119 @@ impl DiskApp {
         cx.notify();
     }
     fn poll_cleanup(&mut self, cx: &mut Context<Self>) {
-        let result = self.cleanup_rx.as_ref().map(|rx| rx.try_recv());
-        match result {
-            Some(Ok(report)) => {
-                self.cleanup_busy = false;
-                self.cleanup_rx = None;
-                if self
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| Arc::ptr_eq(&data.snapshot, &report.snapshot))
-                {
-                    let done = report.succeeded.iter().copied().collect();
-                    self.marked
-                        .retain(|&id| !interaction::covered(&report.snapshot, &done, id));
-                    self.mark_plan =
-                        Arc::new(interaction::mark_plan(&report.snapshot, &self.marked));
-                    self.update_table(cx);
+        if let Some(rx) = &self.cleanup_rx {
+            let report = match rx.try_recv() {
+                Ok(report) => report,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.cleanup_busy = false;
+                    self.cleanup_rx = None;
+                    self.status = "回收站操作线程已停止，请重新扫描".into();
+                    cx.notify();
+                    return;
                 }
-                self.status = format!(
-                    "已移到回收站 {} 项，失败 {} 项",
-                    report.succeeded.len(),
-                    report.failed.len()
-                );
-                if let Some((id, error)) = report.failed.first() {
-                    self.status.push_str(&format!(
-                        " · {}：{} · 请重新扫描",
-                        pretty_path(&report.snapshot.path(*id)),
-                        error
-                    ));
-                } else if !report.succeeded.is_empty() {
-                    self.start_scan(cx);
-                }
-                cx.notify();
+            };
+            self.cleanup_rx = None;
+            self.status = format!(
+                "已移到回收站 {} 项，失败 {} 项",
+                report.succeeded.len(),
+                report.failed.len()
+            );
+            if let Some((id, error)) = report.failed.first() {
+                self.status.push_str(&format!(
+                    " · {}：{}",
+                    pretty_path(&report.snapshot.path(*id)),
+                    error
+                ));
             }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                self.cleanup_busy = false;
-                self.cleanup_rx = None;
-                self.status = "回收站操作线程已停止，请重新扫描".into();
-                cx.notify();
+            if self
+                .data
+                .as_ref()
+                .is_some_and(|data| Arc::ptr_eq(&data.snapshot, &report.snapshot))
+            {
+                self.pending_removals = report.succeeded;
             }
-            _ => {}
+            self.cleanup_busy = !self.pending_removals.is_empty();
+            cx.notify();
         }
+        if !self.pending_removals.is_empty() {
+            self.apply_removals(cx);
+        }
+    }
+
+    fn apply_removals(&mut self, cx: &mut Context<Self>) {
+        // Release the view references, then wait for any in-flight readers
+        // (including exports) on the next poll instead of copying the arena.
+        let data = self.data.as_mut().unwrap();
+        self.pending_query = None;
+        self.pending_map = None;
+        self.table.update(cx, |table, _| {
+            table.delegate_mut().snapshot = None;
+            table.delegate_mut().index = None;
+        });
+        self.types
+            .update(cx, |types, _| types.delegate_mut().index = None);
+        let (Some(snapshot), Some(index)) = (
+            Arc::get_mut(&mut data.snapshot),
+            Arc::get_mut(&mut data.index),
+        ) else {
+            self.table.update(cx, |table, _| {
+                table.delegate_mut().snapshot = Some(data.snapshot.clone());
+                table.delegate_mut().index = Some(data.index.clone());
+            });
+            self.types.update(cx, |types, _| {
+                types.delegate_mut().index = Some(data.index.clone())
+            });
+            return;
+        };
+
+        let removed = self.pending_removals.iter().copied().collect();
+        let fallback = |id| interaction::surviving_ancestor(snapshot, &removed, id);
+        self.scope = fallback(self.scope);
+        self.selected = fallback(self.selected);
+        self.map_root = fallback(self.map_root);
+        for location in self.history.entries_mut() {
+            location.scope = fallback(location.scope);
+            location.selected = fallback(location.selected);
+            location.map_root = fallback(location.map_root);
+        }
+        index.remove_subtrees(snapshot, &self.pending_removals);
+        self.pending_removals.clear();
+        self.cleanup_busy = false;
+        self.expanded.retain(|&id| snapshot.contains_node(id));
+        self.marked.retain(|&id| snapshot.contains_node(id));
+        self.mark_plan = Arc::new(interaction::mark_plan(snapshot, &self.marked));
+
+        // Never expose a deleted row or tile while the new sort/filter and
+        // layout are being computed. New versions discard stale worker results.
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().rows = Arc::default();
+            table.clear_selection(cx);
+        });
+        // Surviving file rows keep their sort keys and filters. Only requery
+        // when results may need refilling, regrouping or reordering.
+        let requery = self.querying
+            || match self.mode {
+                Mode::Files => {
+                    self.duplicates
+                        || self.include_folders
+                        || (self.limit > 0 && self.rows.len() >= self.limit)
+                }
+                Mode::Tree => true,
+            };
+        Arc::make_mut(&mut self.rows).retain(|row| snapshot.contains_node(row.id));
+        self.tiles
+            .retain(|tile| tile.id.is_none_or(|id| snapshot.contains_node(id)));
+        self.types.update(cx, |types, cx| {
+            types.delegate_mut().set_index(data.index.clone());
+            types.clear_selection(cx);
+            types.refresh(cx);
+            cx.notify();
+        });
+        self.update_table(cx);
+        if requery {
+            self.request_query(cx);
+        }
+        self.request_map(cx);
     }
 }

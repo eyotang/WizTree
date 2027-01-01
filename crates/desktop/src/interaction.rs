@@ -19,6 +19,9 @@ impl<T: Clone> History<T> {
         self.entries = vec![value];
         self.cursor = 0;
     }
+    pub fn entries_mut(&mut self) -> &mut [T] {
+        &mut self.entries
+    }
     pub fn can_back(&self) -> bool {
         self.cursor > 0
     }
@@ -60,25 +63,28 @@ pub struct MarkPlan {
     pub roots: Vec<usize>,
     pub allocated: u64,
 }
-pub fn covered(snapshot: &Snapshot, marked: &HashSet<usize>, mut id: usize) -> bool {
+pub fn covered(snapshot: &Snapshot, marked: &HashSet<usize>, id: usize) -> bool {
+    surviving_ancestor(snapshot, marked, id) != id
+}
+
+/// Resolve navigation targets while the old parent chains are still intact.
+pub fn surviving_ancestor(snapshot: &Snapshot, removed: &HashSet<usize>, mut id: usize) -> usize {
+    let mut target = id;
     while id != 0 {
-        let Some(node) = snapshot.nodes.get(id) else {
-            return false;
+        let Some(parent) = snapshot.nodes.get(id).and_then(|node| node.parent) else {
+            return target;
         };
-        if marked.contains(&id) {
-            return true;
+        if removed.contains(&id) {
+            target = parent;
         }
-        let Some(parent) = node.parent else {
-            return false;
-        };
         id = parent;
     }
-    false
+    target
 }
 pub fn mark_plan(snapshot: &Snapshot, marked: &HashSet<usize>) -> MarkPlan {
     let mut plan = MarkPlan::default();
     for &id in marked {
-        if id == 0 || id >= snapshot.nodes.len() {
+        if id == 0 || !snapshot.contains_node(id) {
             continue;
         }
         let parent = snapshot.nodes[id].parent.unwrap_or(0);
@@ -102,7 +108,7 @@ pub fn trash_target(snapshot: &Snapshot, id: usize) -> std::io::Result<std::path
     let node = snapshot
         .nodes
         .get(id)
-        .filter(|_| id != 0)
+        .filter(|node| node.parent.is_some())
         .ok_or_else(fail)?;
     let root = std::fs::canonicalize(&snapshot.root)?;
     if root != snapshot.root {
